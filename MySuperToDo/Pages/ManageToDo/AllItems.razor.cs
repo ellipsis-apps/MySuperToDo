@@ -31,12 +31,14 @@ public partial class AllItems : IAsyncDisposable
     private TreeNode? _contextNode;
     private TreeNode? _dragNode;
     private bool _allItemsCompletedCompletesList = true;
+    private bool _deleteCheckedItems = false;
     private List<TreeNode> _treeData =
     [
         new TreeNode { Text = "📋 All Lists", Expanded = true, Children = new List<TreeNode>() }
     ];
     private const string AllItemsListId = "all-items";
     private const string AllItemsListName = "All To Do Items";
+    private const string AllListsRootText = "📋 All Lists";
     private static string ListItemsPath(string listId) => $"list-items/{listId}";
     private static string ListChildrenPath(string listId) => $"list-children/{listId}";
 
@@ -84,6 +86,7 @@ public partial class AllItems : IAsyncDisposable
         if (settings is not null)
         {
             _allItemsCompletedCompletesList = settings.AllItemsCompletedCompletesList;
+            _deleteCheckedItems = settings.DeleteCheckedItems;
         }
     }
 
@@ -124,7 +127,31 @@ public partial class AllItems : IAsyncDisposable
         {
             return;
         }
-        await GunDb.PutAsync($"list-items/{AllItemsListId}/{itemId}", new ListItemLink { ItemId = itemId });
+
+        _itemsById[itemId] = item;
+
+        if (!_itemIdsByListId.TryGetValue(AllItemsListId, out var allItemIds))
+        {
+            allItemIds = [];
+            _itemIdsByListId[AllItemsListId] = allItemIds;
+        }
+        allItemIds.Add(itemId);
+
+        if (!_itemSubscriptionsById.Contains(itemId))
+        {
+            await GunDb.SubscribeAsync($"items/{itemId}", (itemJson, _) => OnItemReceivedAsync(itemId, itemJson));
+            _itemSubscriptionsById.Add(itemId);
+        }
+
+        RebuildTree();
+        await InvokeAsync(StateHasChanged);
+
+        var membershipPath = $"list-items/{AllItemsListId}/{itemId}";
+        var existing = await GunDb.GetOnceAsync<ListItemLink>(membershipPath);
+        if (existing is null)
+        {
+            await GunDb.PutAsync(membershipPath, new ListItemLink { ItemId = itemId });
+        }
     }
 
     /// <summary>
@@ -375,12 +402,24 @@ public partial class AllItems : IAsyncDisposable
             itemIds = [];
             _itemIdsByListId[listId] = itemIds;
         }
-        itemIds.Add(itemId);
+        var changed = itemIds.Add(itemId);
         if (!_itemSubscriptionsById.Contains(itemId))
         {
             await GunDb.SubscribeAsync($"items/{itemId}", (itemJson, _) => OnItemReceivedAsync(itemId, itemJson));
             _itemSubscriptionsById.Add(itemId);
         }
+
+        var existingItem = await GunDb.GetOnceAsync<ToDoItem>($"items/{itemId}");
+        if (existingItem is not null)
+        {
+            await OnItemReceivedAsync(itemId, JsonSerializer.Serialize(existingItem));
+        }
+
+        if (!changed)
+        {
+            return;
+        }
+
         RebuildTree();
         await InvokeAsync(StateHasChanged);
     }
@@ -392,18 +431,19 @@ public partial class AllItems : IAsyncDisposable
     /// <param name="itemId">The ID of the item.</param>
     /// <param name="json">The JSON string representing the ToDo item.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
-    private Task OnItemReceivedAsync(string itemId, string json)
+    private async Task OnItemReceivedAsync(string itemId, string json)
     {
+        try { await JSRuntime.InvokeVoidAsync("console.log", $"###TRACE### AllItems.OnItemReceivedAsync: itemId={itemId}, jsonNull={(json==null)}, len={(json?.Length ?? 0)}"); } catch { }
+
         var item = JsonSerializer.Deserialize<ToDoItem>(json);
         if (item is null || string.IsNullOrWhiteSpace(item.Title))
         {
-            return Task.CompletedTask;
+            return;
         }
         item.Id = string.IsNullOrWhiteSpace(item.Id) ? itemId : item.Id;
         _itemsById[itemId] = item;
         RebuildTree();
         _ = InvokeAsync(StateHasChanged);
-        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -492,10 +532,19 @@ public partial class AllItems : IAsyncDisposable
     /// <returns>A task representing the asynchronous operation.</returns>
     private async Task OnTodoItemCheckedChangedAsync(TreeNode node, bool isChecked)
     {
+        // Refresh user settings in case they've changed in another view/tab
+        await LoadUserSettingsAsync();
         if (!node.IsTodoItem || string.IsNullOrWhiteSpace(node.Id))
         {
             return;
         }
+        // If user preference is to delete checked items, remove the item instead
+        if (isChecked && _deleteCheckedItems)
+        {
+            await DeleteItemAsync(node.Id);
+            return;
+        }
+
         var targetStatus = isChecked ? ToDoStatus.Completed : ToDoStatus.New;
         if (!_itemsById.TryGetValue(node.Id, out var item))
         {
@@ -521,6 +570,8 @@ public partial class AllItems : IAsyncDisposable
     /// <returns>A task representing the asynchronous operation.</returns>
     private async Task OnListCheckedChangedAsync(TreeNode node, bool isChecked)
     {
+        // Refresh user settings in case they've changed in another view/tab
+        await LoadUserSettingsAsync();
         if (node.IsTodoItem || string.IsNullOrWhiteSpace(node.Id))
         {
             return;
@@ -530,6 +581,13 @@ public partial class AllItems : IAsyncDisposable
         {
             return;
         }
+        // If user preference is to delete checked items/lists, remove the list instead
+        if (isChecked && _deleteCheckedItems)
+        {
+            await DeleteListAsync(list.Id);
+            return;
+        }
+
         list.Status = isChecked ? ToDoStatus.Completed : ToDoStatus.New;
         await GunDb.PutAsync($"lists/{list.Id}", list);
         if (isChecked)
@@ -538,6 +596,104 @@ public partial class AllItems : IAsyncDisposable
             await TryAutoCompleteAncestorListsAsync(list.Id);
         }
         node.IsCompleted = isChecked;
+        RebuildTree();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task DeleteItemAsync(string itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId)) return;
+
+        try
+        {
+            // remove the item itself
+            await GunDb.RemoveAsync($"items/{itemId}");
+
+            // remove any list-membership links
+            foreach (var kvp in _itemIdsByListId.ToList())
+            {
+                var listId = kvp.Key;
+                var set = kvp.Value;
+                if (set.Contains(itemId))
+                {
+                    await GunDb.RemoveAsync($"list-items/{listId}/{itemId}");
+                }
+            }
+
+            // unsubscribe and local cleanup
+            if (_itemSubscriptionsById.Contains(itemId))
+            {
+                await GunDb.UnsubscribeAsync($"items/{itemId}");
+                _itemSubscriptionsById.Remove(itemId);
+            }
+            _itemsById.Remove(itemId);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Failed to delete item {itemId}: {ex.Message}");
+        }
+
+        RebuildTree();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task DeleteListAsync(string listId)
+    {
+        if (string.IsNullOrWhiteSpace(listId)) return;
+
+        // Protect the special "All To Do Items" root list from deletion
+        if (string.Equals(listId, AllItemsListId, StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine($"Prevented deletion of root list '{listId}'.");
+            return;
+        }
+        // Also protect the UI root node (the "All Lists" root) by name
+        var list = _listsBySoul.Values.FirstOrDefault(l => string.Equals(l.Id, listId, StringComparison.OrdinalIgnoreCase));
+        if (list is not null && string.Equals(list.Name, AllListsRootText, StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine($"Prevented deletion of UI root list '{listId}' (name: {list.Name}).");
+            return;
+        }
+
+        try
+        {
+            // remove the list record
+            await GunDb.RemoveAsync($"lists/{listId}");
+
+            // remove list-items links
+            if (_itemIdsByListId.TryGetValue(listId, out var itemIds))
+            {
+                foreach (var itemId in itemIds.ToList())
+                {
+                    await GunDb.RemoveAsync($"list-items/{listId}/{itemId}");
+                }
+            }
+
+            // remove child links for this list
+            if (_childListIdsByParentId.TryGetValue(listId, out var childListIds))
+            {
+                foreach (var childId in childListIds.ToList())
+                {
+                    await GunDb.RemoveAsync($"list-children/{listId}/{childId}");
+                }
+            }
+
+            // remove references to this list from any parent
+            foreach (var kvp in _childListIdsByParentId.ToList())
+            {
+                var parentId = kvp.Key;
+                var set = kvp.Value;
+                if (set.Contains(listId))
+                {
+                    await GunDb.RemoveAsync($"list-children/{parentId}/{listId}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Failed to delete list {listId}: {ex.Message}");
+        }
+
         RebuildTree();
         await InvokeAsync(StateHasChanged);
     }

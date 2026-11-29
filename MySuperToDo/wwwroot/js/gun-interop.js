@@ -316,6 +316,12 @@ export function initialize(peers, appScope) {
     try {
         console.debug('[GunInterop] initialize peers:', peers);
         _gun = Gun(opts);
+        _gun.on('hi', peer => {
+            console.debug('[GunInterop] peer connected:', peer?.url ?? peer);
+        });
+        _gun.on('bye', peer => {
+            console.debug('[GunInterop] peer disconnected:', peer?.url ?? peer);
+        });
     }
     catch (err) {
         console.error('[GunInterop] initialize error', err);
@@ -329,9 +335,17 @@ export function initialize(peers, appScope) {
  * Reinitializes the Gun instance with a new peer list while preserving the app reticle.
  */
 export function reinitialize(peers, appScope) {
-    // console.debug('[GunInterop] reinitialize peers:', peers);
-    disposeAll();
-    initialize(peers, appScope);
+    if (!_gun) {
+        initialize(peers, appScope);
+        return;
+    }
+
+    try {
+        _gun.opt({ peers: peers && peers.length > 0 ? peers : [] });
+        console.debug('[GunInterop] reinitialize peers preserved instance:', peers);
+    } catch (err) {
+        console.error('[GunInterop] reinitialize peers failed:', err);
+    }
 }
 
 /**
@@ -339,9 +353,21 @@ export function reinitialize(peers, appScope) {
  */
 export function putAsync(path, jsonData) {
     return new Promise((resolve, reject) => {
-        getNode(path).put(JSON.parse(jsonData), ({ err }) => {
-            if (err) reject(new Error(err));
-            else resolve(true);
+        const value = JSON.parse(jsonData);
+        getNode(path).put(value, ack => {
+            if (ack && ack.err) {
+                reject(new Error(ack.err));
+                return;
+            }
+
+            try {
+                const debug = globalThis?.localStorage?.getItem('gunDebugSync');
+                if (debug === '1' || String(debug ?? '').toLowerCase() === 'true') {
+                    console.debug('[GunSync] put', { path, keys: Object.keys(value ?? {}) });
+                }
+            } catch { }
+
+            resolve(true);
         });
     });
 }
@@ -434,30 +460,58 @@ export function unsubscribe(path) {
  * the same path — each gets its own .map().on() and therefore its own initial replay.
  */
 export function subscribeMap(subscriptionId, path, dotNetRef, callbackMethod) {
-    const seenSouls = new Set(); // Track which souls we've seen to detect deletions
+    const seenSouls = new Set();
+    const lastDataBySoul = new Map();
+    const referencedSubscriptions = new Map();
 
-    const node = getNode(path).map().on((data, soul) => {
-        // Handle null data first (before using 'in' operator)
+    const emit = (data, soul) => {
         if (data == null) {
             if (seenSouls.has(soul)) {
-                // This is a real deletion - pass empty string to signal removal
                 invokeDotNetCallback(dotNetRef, callbackMethod, '', soul, '[GunDB] map callback error:');
             }
-            // If we haven't seen this soul before, skip it (initial empty state)
             return;
         }
 
-        // Skip GunDB soul-reference objects {#: "soul"}
-        if (typeof data !== 'object' || '#' in data) return;
+        if (typeof data !== 'object') return;
 
-        // Remember this soul for future deletion detection
         seenSouls.add(soul);
 
-        // Pass the data back to .NET
-        invokeDotNetCallback(dotNetRef, callbackMethod, JSON.stringify(data), soul, '[GunDB] map callback error:');
+        const serialized = JSON.stringify(data);
+        if (lastDataBySoul.get(soul) === serialized) return;
+        lastDataBySoul.set(soul, serialized);
+
+        try {
+            const debug = globalThis?.localStorage?.getItem('gunDebugSync');
+            if (debug === '1' || String(debug ?? '').toLowerCase() === 'true') {
+                console.debug('[GunSync] map', { path, soul, keys: Object.keys(data) });
+            }
+        } catch { }
+
+        invokeDotNetCallback(dotNetRef, callbackMethod, serialized, soul, '[GunDB] map callback error:');
+    };
+
+    const node = getNode(path).map().on((data, soul) => {
+        if (data == null) {
+            emit(null, soul);
+            return;
+        }
+
+        if (typeof data === 'object' && typeof data['#'] === 'string') {
+            const referencedSoul = data['#'];
+            if (!referencedSubscriptions.has(referencedSoul)) {
+                const referencedNode = _gun.get(referencedSoul).on(resolved => {
+                    if (resolved == null || (typeof resolved === 'object' && typeof resolved['#'] === 'string')) return;
+                    emit(resolved, referencedSoul);
+                });
+                referencedSubscriptions.set(referencedSoul, referencedNode);
+            }
+            return;
+        }
+
+        emit(data, soul);
     });
 
-    _mapSubscriptions.set(subscriptionId, { node, dotNetRef });
+    _mapSubscriptions.set(subscriptionId, { node, dotNetRef, referencedSubscriptions });
 }
 
 /**
@@ -467,6 +521,9 @@ export function unsubscribeMap(subscriptionId) {
     const entry = _mapSubscriptions.get(subscriptionId);
     if (entry) {
         entry.node.off();
+        for (const referencedNode of entry.referencedSubscriptions?.values() ?? []) {
+            referencedNode.off();
+        }
         _mapSubscriptions.delete(subscriptionId);
     }
 }
@@ -503,3 +560,95 @@ export function disposeAll() {
     _gun = null;
     _reticle = null;
 }
+
+export async function loginOrRegister(alias, password) {
+    return new Promise((resolve, reject) => {
+        if (!_gun) return reject(new Error('Gun is not initialised'));
+
+        const normalizedAlias = String(alias ?? '').trim().toLowerCase();
+        if (!normalizedAlias) return reject(new Error('alias is required'));
+
+        const isAuthDebugEnabled = () => {
+            try {
+                const raw = globalThis?.localStorage?.getItem('gunDebugAuth');
+                return raw === '1' || String(raw ?? '').toLowerCase() === 'true';
+            } catch {
+                return false;
+            }
+        };
+
+        const debugAuth = (message, data) => {
+            if (!isAuthDebugEnabled()) return;
+            try { console.debug('[GunAuth]', message, data ?? {}); } catch { }
+        };
+
+        const currentPub = () => (_gun.user() && _gun.user()._ && _gun.user()._.sea)
+            ? _gun.user()._.sea.pub
+            : null;
+
+        const userNotFound = (err) => {
+            const text = String(err ?? '').toLowerCase();
+            return text.includes('not found')
+                || text.includes('no user')
+                || text.includes('unknown user')
+                || text.includes('cannot be found');
+        };
+
+        debugAuth('loginOrRegister:start', { alias: normalizedAlias });
+
+        const resolveAuthenticated = (created) => {
+            const pub = currentPub();
+            debugAuth('loginOrRegister:authSuccess', { alias: normalizedAlias, pub, created });
+            resolve({ pub, created });
+        };
+
+        try {
+            // Do not decide whether an account exists from a local .once() alias lookup.
+            // SEA authentication is the source of truth and prevents two clean browsers
+            // from independently creating the same alias with different public keys.
+            _gun.user().auth(normalizedAlias, password, authAck => {
+                if (!authAck || !authAck.err) {
+                    resolveAuthenticated(false);
+                    return;
+                }
+
+                const authErr = String(authAck.err);
+                debugAuth('loginOrRegister:authError', { alias: normalizedAlias, error: authErr });
+
+                if (!userNotFound(authErr)) {
+                    reject(new Error(authErr));
+                    return;
+                }
+
+                debugAuth('loginOrRegister:accountMissing', { alias: normalizedAlias });
+                _gun.user().create(normalizedAlias, password, createAck => {
+                    if (createAck && createAck.err) {
+                        const createErr = String(createAck.err);
+                        debugAuth('loginOrRegister:createError', { alias: normalizedAlias, error: createErr });
+
+                        if (createErr.toLowerCase().includes('already')) {
+                            // Creation lost a race. Re-authenticate instead of creating again.
+                            _gun.user().auth(normalizedAlias, password, retryAck => {
+                                if (retryAck && retryAck.err) {
+                                    debugAuth('loginOrRegister:retryAuthError', { alias: normalizedAlias, error: String(retryAck.err) });
+                                    reject(new Error(retryAck.err));
+                                    return;
+                                }
+                                resolveAuthenticated(false);
+                            });
+                            return;
+                        }
+
+                        reject(new Error(createErr));
+                        return;
+                    }
+
+                    debugAuth('loginOrRegister:createSuccess', { alias: normalizedAlias });
+                    resolveAuthenticated(true);
+                });
+            });
+        }
+        catch (err) { reject(err); }
+    });
+}
+

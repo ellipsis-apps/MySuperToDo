@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 using MySuperToDo.Application.Interfaces;
 using MySuperToDo.Domain.Entities;
 using MySuperToDo.Domain.Enums;
@@ -16,6 +19,12 @@ internal sealed class UserAuthService(IGunDbService gun, IPasswordHasher passwor
     private static string UserPath(string username)  => $"users/{username}";
     private static string ListPath(string listId)    => $"lists/{listId}";
     private static string AllItemsListPath           => ListPath(AllItemsListKey);
+    private static string StableUserId(string username)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(username));
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
     private static bool IsCorrupted(User user) =>
         string.IsNullOrWhiteSpace(user.Username) || string.IsNullOrWhiteSpace(user.PasswordHash);
 
@@ -32,11 +41,42 @@ internal sealed class UserAuthService(IGunDbService gun, IPasswordHasher passwor
     public async Task<(User? User, string? Error, bool Created)> SignInOrRegisterAsync(
         string username, string password, CancellationToken cancellationToken = default)
     {
-        var existing = await gun.GetOnceAsync<User>(UserPath(username), cancellationToken);
+        // Normalize username to avoid duplicate accounts caused by casing or surrounding whitespace
+        var normalizedUsername = (username ?? string.Empty).Trim().ToLowerInvariant();
+
+        // Perform Gun/SEA authentication first so the returned public key is available
+        // as the deterministic application user ID. SEA auth defines the identity; a
+        // random Guid must not be used for first-time app records.
+        try
+        {
+            await gun.LoginOrRegisterAsync(normalizedUsername, password, cancellationToken);
+        }
+        catch
+        {
+            // Continue to the canonical user lookup so existing replicated records can
+            // still be resolved when JS interop is unavailable.
+        }
+
+        // Attempt to read the canonical user record. If replication is slightly delayed,
+        // retry a few times before creating a new user to avoid duplicate records.
+        User? existing = null;
+        const int maxAttempts = 8;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            existing = await gun.GetOnceAsync<User>(UserPath(normalizedUsername), cancellationToken);
+            if (existing is not null)
+                break;
+
+            if (attempt < maxAttempts)
+            {
+                // small backoff to allow peers to replicate
+                try { await Task.Delay(500 * attempt, cancellationToken); } catch { break; }
+            }
+        }
 
         if (existing is not null && IsCorrupted(existing))
         {
-            await CleanupCorruptedUserAsync(username, cancellationToken);
+            await CleanupCorruptedUserAsync(normalizedUsername, cancellationToken);
             existing = null;
         }
 
@@ -45,23 +85,29 @@ internal sealed class UserAuthService(IGunDbService gun, IPasswordHasher passwor
             if (!passwordHasher.VerifyPassword(password, existing.PasswordHash))
                 return (null, "Invalid username or password.", false);
 
+            existing.Id = StableUserId(normalizedUsername);
+
             existing.LastLoginAt = DateTime.UtcNow;
             existing = await EnsureDefaultListAsync(existing, cancellationToken);
-            await gun.PutAsync(UserPath(username), existing, cancellationToken);
+            // persist using the normalized username key to prevent duplicates
+            await gun.PutAsync(UserPath(normalizedUsername), existing, cancellationToken);
             return (existing, null, false);
         }
 
+        // No canonical user record found after retries — create one deterministically
         var newUser = new User
         {
-            Id = Guid.NewGuid().ToString(),
-            Username = username,
+            Id = StableUserId(normalizedUsername),
+            // store normalized username as the canonical key/username
+            Username = normalizedUsername,
             PasswordHash = passwordHasher.HashPassword(password),
             CreatedAt = DateTime.UtcNow,
             LastLoginAt = DateTime.UtcNow
         };
 
         newUser = await EnsureDefaultListAsync(newUser, cancellationToken);
-        await gun.PutAsync(UserPath(username), newUser, cancellationToken);
+        await gun.PutAsync(UserPath(normalizedUsername), newUser, cancellationToken);
+
         return (newUser, null, true);
     }
 

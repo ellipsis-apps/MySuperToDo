@@ -124,7 +124,31 @@ public partial class Lists : IAsyncDisposable
         {
             return;
         }
-        await GunDb.PutAsync($"list-items/{AllItemsListId}/{itemId}", new ListItemLink { ItemId = itemId });
+
+        _itemsById[itemId] = item;
+
+        if (!_itemIdsByListId.TryGetValue(AllItemsListId, out var allItemIds))
+        {
+            allItemIds = [];
+            _itemIdsByListId[AllItemsListId] = allItemIds;
+        }
+        allItemIds.Add(itemId);
+
+        if (!_itemSubscriptionsById.Contains(itemId))
+        {
+            await GunDb.SubscribeAsync($"items/{itemId}", (itemJson, _) => OnItemReceivedAsync(itemId, itemJson));
+            _itemSubscriptionsById.Add(itemId);
+        }
+
+        RebuildTree();
+        await InvokeAsync(StateHasChanged);
+
+        var membershipPath = $"list-items/{AllItemsListId}/{itemId}";
+        var existing = await GunDb.GetOnceAsync<ListItemLink>(membershipPath);
+        if (existing is null)
+        {
+            await GunDb.PutAsync(membershipPath, new ListItemLink { ItemId = itemId });
+        }
     }
 
     /// <summary>
@@ -562,12 +586,10 @@ public partial class Lists : IAsyncDisposable
         var jsonLength = json?.Length ?? 0;
         var jsonCodes = jsonIsNull ? "NULL" : string.Join(",", json.Take(20).Select(c => (int)c));
 
-        // //await JSRuntime.InvokeVoidAsync("console.log", , $"###TRACE### OnListMembershipReceivedAsync START: listId={listId}, soul={soul}, null={jsonIsNull}, len={jsonLength}, codes=[{jsonCodes}]");
-
         // Check if the item is being removed (empty json means deletion)
         if (string.IsNullOrWhiteSpace(json))
         {
-            // //await JSRuntime.InvokeVoidAsync("console.log", , $"###TRACE### REMOVAL CODE PATH: Handling deletion");
+            try { await JSRuntime.InvokeVoidAsync("console.log", $"###TRACE### REMOVAL CODE PATH: listId={listId}, soul={soul}"); } catch { }
 
             // When removing via subscribeMap, the soul is just the item ID, not the full path
             // The listId is already provided as a parameter
@@ -622,12 +644,25 @@ public partial class Lists : IAsyncDisposable
                 itemIdsToAdd = [];
                 _itemIdsByListId[listId] = itemIdsToAdd;
             }
-            itemIdsToAdd.Add(itemId2);
+            var membershipChanged = itemIdsToAdd.Add(itemId2);
             if (!_itemSubscriptionsById.Contains(itemId2))
             {
+                try { await JSRuntime.InvokeVoidAsync("console.log", $"###TRACE### Subscribing to item subscription for {itemId2}"); } catch { }
                 await GunDb.SubscribeAsync($"items/{itemId2}", (itemJson, _) => OnItemReceivedAsync(itemId2, itemJson));
                 _itemSubscriptionsById.Add(itemId2);
             }
+
+            var existingItem = await GunDb.GetOnceAsync<ToDoItem>($"items/{itemId2}");
+            if (existingItem is not null)
+            {
+                await OnItemReceivedAsync(itemId2, JsonSerializer.Serialize(existingItem));
+            }
+
+            if (!membershipChanged)
+            {
+                return;
+            }
+
             RebuildTree();
             await InvokeAsync(StateHasChanged);
         }
@@ -644,18 +679,19 @@ public partial class Lists : IAsyncDisposable
     /// <param name="itemId">The ID of the item.</param>
     /// <param name="json">The JSON string representing the ToDo item.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
-    private Task OnItemReceivedAsync(string itemId, string json)
+    private async Task OnItemReceivedAsync(string itemId, string json)
     {
+        try { await JSRuntime.InvokeVoidAsync("console.log", $"###TRACE### OnItemReceivedAsync: itemId={itemId}, jsonNull={(json==null)}, len={(json?.Length ?? 0)}"); } catch { }
+
         var item = JsonSerializer.Deserialize<ToDoItem>(json);
         if (item is null || string.IsNullOrWhiteSpace(item.Title))
         {
-            return Task.CompletedTask;
+            return;
         }
         item.Id = string.IsNullOrWhiteSpace(item.Id) ? itemId : item.Id;
         _itemsById[itemId] = item;
         RebuildTree();
         _ = InvokeAsync(StateHasChanged);
-        return Task.CompletedTask;
     }
 
     /// <summary>
