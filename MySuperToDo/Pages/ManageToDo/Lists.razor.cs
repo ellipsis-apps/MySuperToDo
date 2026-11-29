@@ -124,7 +124,31 @@ public partial class Lists : IAsyncDisposable
         {
             return;
         }
-        await GunDb.PutAsync($"list-items/{AllItemsListId}/{itemId}", new ListItemLink { ItemId = itemId });
+
+        _itemsById[itemId] = item;
+
+        if (!_itemIdsByListId.TryGetValue(AllItemsListId, out var allItemIds))
+        {
+            allItemIds = [];
+            _itemIdsByListId[AllItemsListId] = allItemIds;
+        }
+        allItemIds.Add(itemId);
+
+        if (!_itemSubscriptionsById.Contains(itemId))
+        {
+            await GunDb.SubscribeAsync($"items/{itemId}", (itemJson, _) => OnItemReceivedAsync(itemId, itemJson));
+            _itemSubscriptionsById.Add(itemId);
+        }
+
+        RebuildTree();
+        await InvokeAsync(StateHasChanged);
+
+        var membershipPath = $"list-items/{AllItemsListId}/{itemId}";
+        var existing = await GunDb.GetOnceAsync<ListItemLink>(membershipPath);
+        if (existing is null)
+        {
+            await GunDb.PutAsync(membershipPath, new ListItemLink { ItemId = itemId });
+        }
     }
 
     /// <summary>
@@ -562,9 +586,6 @@ public partial class Lists : IAsyncDisposable
         var jsonLength = json?.Length ?? 0;
         var jsonCodes = jsonIsNull ? "NULL" : string.Join(",", json.Take(20).Select(c => (int)c));
 
-        // Emit a console trace so the browser shows incoming map callbacks
-        try { await JSRuntime.InvokeVoidAsync("console.log", $"###TRACE### OnListMembershipReceivedAsync START: listId={listId}, soul={soul}, null={jsonIsNull}, len={jsonLength}, codes=[{jsonCodes}]"); } catch { }
-
         // Check if the item is being removed (empty json means deletion)
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -623,13 +644,25 @@ public partial class Lists : IAsyncDisposable
                 itemIdsToAdd = [];
                 _itemIdsByListId[listId] = itemIdsToAdd;
             }
-            itemIdsToAdd.Add(itemId2);
+            var membershipChanged = itemIdsToAdd.Add(itemId2);
             if (!_itemSubscriptionsById.Contains(itemId2))
             {
                 try { await JSRuntime.InvokeVoidAsync("console.log", $"###TRACE### Subscribing to item subscription for {itemId2}"); } catch { }
                 await GunDb.SubscribeAsync($"items/{itemId2}", (itemJson, _) => OnItemReceivedAsync(itemId2, itemJson));
                 _itemSubscriptionsById.Add(itemId2);
             }
+
+            var existingItem = await GunDb.GetOnceAsync<ToDoItem>($"items/{itemId2}");
+            if (existingItem is not null)
+            {
+                await OnItemReceivedAsync(itemId2, JsonSerializer.Serialize(existingItem));
+            }
+
+            if (!membershipChanged)
+            {
+                return;
+            }
+
             RebuildTree();
             await InvokeAsync(StateHasChanged);
         }

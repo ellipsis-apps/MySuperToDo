@@ -3,22 +3,31 @@ echo ================================
 echo Publishing MySuperToDo Blazor WASM
 echo ================================
 
-dotnet publish ".\MySuperToDo\MySuperToDo.csproj" -c Release -o ".\publish" -p:BaseHref="/MySuperToDo/"
+set REMOTEUSER=silverfox1948
+set REMOTEHOST=ionos
+set REMOTETARGET=/home/silverfox1948/myapps/mysupertodo
+
+dotnet publish ".\MySuperToDo\MySuperToDo.csproj" -c Release -o ".\publish"
 if %ERRORLEVEL% neq 0 (
     echo Publish failed.
     goto failed
 )
 
+echo ================================
 echo Publish complete.
-
-
 echo ================================
-echo Clearing REMOTE folder
+echo Stopping Caddy on %REMOTEHOST%
 echo ================================
 
-set REMOTEUSER=silverfox1948
-set REMOTEHOST=ionos
-set REMOTETARGET=/home/silverfox1948/myapps/mysupertodo
+ssh %REMOTEHOST% "sudo systemctl stop caddy"
+if %ERRORLEVEL% neq 0 (
+    echo Failed to stop Caddy.
+    goto failed
+)
+
+echo ================================
+echo Clearing folder on %REMOTEHOST%
+echo ================================
 
 ssh %REMOTEHOST% "sudo rm -rf %REMOTETARGET%/*"
 if %ERRORLEVEL% neq 0 (
@@ -26,21 +35,22 @@ if %ERRORLEVEL% neq 0 (
     goto failed
 )
 
+echo ================================
 echo REMOTEHOST folder cleared.
-
-
 echo ================================
-echo Copying new build to REMOTEHOST
+echo Copying new build to %REMOTEHOST% via tar-over-ssh
 echo ================================
 
-scp -r ".\publish\wwwroot\*" %REMOTEUSER%@%REMOTEHOST%:%REMOTETARGET%
+:: IMPORTANT: tar-over-ssh requires Git Bash tar + ssh
+:: Use Windows path conversion for Git Bash tar
+"C:\Program Files\Git\bin\bash.exe" -c "tar -cf - -C publish/wwwroot . | ssh %REMOTEUSER%@%REMOTEHOST% 'tar -xf - -C %REMOTETARGET%'"
 if %ERRORLEVEL% neq 0 (
     echo Copy failed.
     goto failed
 )
 
 echo ================================
-echo Replacing appsettings.json on Pi
+echo Replacing appsettings.json on %REMOTEHOST%
 echo ================================
 
 scp ".\publish\wwwroot\appsettings.json.ignore" %REMOTEUSER%@%REMOTEHOST%:%REMOTETARGET%/appsettings.json
@@ -56,7 +66,7 @@ echo Copy complete.
 echo ================================
 
 echo ================================
-echo Restarting Caddy on Pi
+echo Restarting Caddy on %REMOTEHOST%
 echo ================================
 
 ssh %REMOTEHOST% "sudo systemctl restart caddy"
@@ -65,6 +75,7 @@ if %ERRORLEVEL% neq 0 (
     goto failed
 )
 
+echo ================================
 echo Caddy restarted successfully.
 echo ================================
 echo Deployment complete.
