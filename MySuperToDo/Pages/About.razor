@@ -1,0 +1,37 @@
+@page "/about"
+
+<PageTitle>About</PageTitle>
+
+<RadzenCard Style="max-width: 40rem;">
+	<RadzenStack Gap="0.75rem">
+		<h1>About MySuperToDo</h1>
+		<p>
+			MySuperToDo is a local-first task application powered by GunDB.
+		</p>
+		<p>
+			<strong>Version:</strong> @_version
+		</p>
+	</RadzenStack>
+</RadzenCard>
+
+@code {
+	private readonly string _version = GetVersion();
+
+	private static string GetVersion()
+	{
+		var informationalVersion = typeof(App).Assembly
+			.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+			.Cast<System.Reflection.AssemblyInformationalVersionAttribute>()
+			.FirstOrDefault()?.InformationalVersion;
+
+		if (string.IsNullOrWhiteSpace(informationalVersion))
+		{
+			return typeof(App).Assembly.GetName().Version?.ToString(3) ?? "Unknown";
+		}
+
+		var separatorIndex = informationalVersion.IndexOf('+');
+		return separatorIndex >= 0
+			? informationalVersion[..separatorIndex]
+			: informationalVersion;
+	}
+}
