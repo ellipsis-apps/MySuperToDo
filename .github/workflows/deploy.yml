@@ -16,10 +16,18 @@ jobs:
     - name: Setup .NET
       uses: actions/setup-dotnet@v4
       with:
-        dotnet-version: 10.0.x
+        dotnet-version: 11.0.x
+
+    - name: Calculate Version
+      run: |
+        echo "VERSION=0.0.${{ github.run_number }}" >> $GITHUB_ENV
 
     - name: Publish Blazor WASM
-      run: dotnet publish MySuperToDo/MySuperToDo.csproj -c Release -o build
+      run: |
+        dotnet publish MySuperToDo/MySuperToDo.csproj \
+          -c Release \
+          -o build \
+          -p:Version=${{ env.VERSION }}
 
     - name: Fix base href for GitHub Pages
       run: |
@@ -33,6 +41,7 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+
     permissions:
       pages: write
       id-token: write
